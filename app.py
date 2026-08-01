@@ -11,13 +11,14 @@ import os
 import re
 import sqlite3
 import sys
+import threading
+import traceback
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from functools import lru_cache
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 PORT = int(os.environ.get("PORT", 8011))
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "britannica.db")
-STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(ROOT, "britannica.db")
 
 STOPWORDS = set("""a an and are as at be by for from has have how i in is it its
 of on or that the this to was were what when where which who whom why will with
@@ -29,11 +30,15 @@ QUESTION_PREFIX = re.compile(
     r"does|do|has|have|had)\s+", re.I)
 
 
+_local = threading.local()
+
 def get_db():
+    """One SQLite connection per thread (server is multi-threaded)."""
     if not os.path.exists(DB_PATH):
         sys.exit("britannica.db not found - run `python3 ingest.py` first.")
-    db = sqlite3.connect(DB_PATH, check_same_thread=False)
-    return db
+    if not hasattr(_local, "db"):
+        _local.db = sqlite3.connect(DB_PATH)
+    return _local.db
 
 
 def extract_terms(q):
@@ -74,10 +79,10 @@ def best_passages(text, terms, max_passages=2, max_len=900):
 
 class Api:
     def __init__(self):
-        self.db = get_db()
-        self.count = self.db.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
+        self.count = get_db().execute("SELECT COUNT(*) FROM articles").fetchone()[0]
 
     def ask(self, q):
+        db = get_db()
         terms = extract_terms(q)
         if not terms:
             return {"answer": "Ask me something — I hold the entire 1911 "
@@ -86,12 +91,12 @@ class Api:
         rows = []
         # 1. exact / prefix title match gets top priority
         joined = " ".join(terms)
-        rows += self.db.execute(
+        rows += db.execute(
             "SELECT id,title,page,text FROM articles WHERE title = ? COLLATE NOCASE "
             "LIMIT 1", (joined,)).fetchall()
         # 2. BM25 over title (weighted 8x) + body
         try:
-            rows += self.db.execute(
+            rows += db.execute(
                 "SELECT a.id, a.title, a.page, a.text "
                 "FROM fts JOIN articles a ON a.id = fts.rowid "
                 "WHERE fts MATCH ? ORDER BY bm25(fts, 8.0, 1.0) LIMIT 6",
@@ -134,22 +139,43 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/ask":
-            q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
-            resp = self.api.ask(q)
-            self._send(200, json.dumps(resp).encode())
-        elif parsed.path == "/api/stats":
-            self._send(200, json.dumps({"articles": self.api.count}).encode())
-        elif parsed.path in ("/", "/index.html"):
-            with open(os.path.join(STATIC, "index.html"), "rb") as f:
-                self._send(200, f.read(), "text/html; charset=utf-8")
-        else:
-            self._send(404, b'{"error":"not found"}')
+        try:
+            if parsed.path == "/api/ask":
+                q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+                resp = self.api.ask(q)
+                self._send(200, json.dumps(resp).encode())
+            elif parsed.path == "/api/stats":
+                self._send(200, json.dumps({"articles": self.api.count}).encode())
+            elif parsed.path in ("/", "/index.html"):
+                with open(os.path.join(ROOT, "index.html"), "rb") as f:
+                    self._send(200, f.read(), "text/html; charset=utf-8")
+            elif parsed.path == "/search.js":
+                with open(os.path.join(ROOT, "search.js"), "rb") as f:
+                    self._send(200, f.read(), "text/javascript; charset=utf-8")
+            elif parsed.path.startswith("/data/") and ".." not in parsed.path:
+                fp = os.path.join(ROOT, parsed.path.lstrip("/"))
+                if os.path.isfile(fp):
+                    with open(fp, "rb") as f:
+                        self._send(200, f.read(), "application/octet-stream")
+                else:
+                    self._send(404, b'{"error":"not found"}')
+            else:
+                self._send(404, b'{"error":"not found"}')
+        except BrokenPipeError:
+            pass
+        except Exception as e:
+            traceback.print_exc()
+            if parsed.path.startswith("/api/"):
+                self._send(500, json.dumps(
+                    {"error": f"{type(e).__name__}: {e}"}).encode())
+            else:
+                self._send(500, b'{"error":"internal error"}')
 
     def log_message(self, *a):
         pass
@@ -159,7 +185,7 @@ def main():
     Handler.api = Api()
     print(f"{Handler.api.count} articles loaded.")
     print(f"Serving on  http://localhost:{PORT}")
-    HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

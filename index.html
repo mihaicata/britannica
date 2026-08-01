@@ -47,7 +47,7 @@
 <header>
   <h1>Encyclopædia Britannica</h1>
   <span class="sub">Eleventh Edition · 1911 · ask it anything</span>
-  <span id="stats"></span>
+  <span id="stats">loading…</span>
 </header>
 
 <div id="chat">
@@ -67,17 +67,59 @@ Type your question, or press the microphone and speak.
 </form>
 <div class="hint">Voice input and read-aloud use your browser's speech engine (works best in Chrome/Edge/Safari).</div>
 
+<script src="search.js"></script>
 <script>
 const chat = document.getElementById('chat');
 const form = document.getElementById('form');
 const inp  = document.getElementById('q');
 const mic  = document.getElementById('mic');
 const spk  = document.getElementById('speakToggle');
+const stats= document.getElementById('stats');
 let speakAnswers = false;
+let mode = null;   // 'server' (app.py) or 'static' (GitHub Pages)
 
-fetch('/api/stats').then(r=>r.json())
-  .then(d=>document.getElementById('stats').textContent =
-    d.articles.toLocaleString()+' articles indexed');
+const NO_DATA_HINT =
+  "This deployment has no data yet.\n\n" +
+  "Build the search index and commit it:\n" +
+  "  1. python3 ingest.py        (downloads all ~40,000 articles, once)\n" +
+  "  2. python3 build_static.py  (exports the data/ folder)\n" +
+  "  3. git add data && git commit -m 'add index' && git push\n\n" +
+  "GitHub Pages will then serve the full encyclopedia statically.\n" +
+  "(Running locally instead? Just do step 1, then: python3 app.py)";
+
+// ---- static-mode shard loader: fetch .json.gz + decompress in the browser
+async function gzLoader(path){
+  const r = await fetch(path, {cache: 'force-cache'});
+  if(!r.ok) return null;
+  let stream = r.body;
+  if(typeof DecompressionStream !== 'undefined'){
+    stream = r.body.pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(stream).text());
+  }
+  throw new Error('This browser lacks DecompressionStream; please use a current Chrome, Edge, Safari or Firefox.');
+}
+
+async function detectMode(){
+  try{
+    const r = await fetch('api/stats');
+    if(r.ok && (r.headers.get('content-type')||'').includes('json')){
+      const d = await r.json();
+      mode = 'server';
+      stats.textContent = d.articles.toLocaleString()+' articles indexed';
+      return;
+    }
+  }catch(e){}
+  try{
+    const n = await EBSearch.init(gzLoader);
+    mode = 'static';
+    stats.textContent = n.toLocaleString()+' articles indexed · in-browser search';
+  }catch(e){
+    mode = 'none';
+    stats.textContent = 'no data';
+    add('bot', NO_DATA_HINT);
+  }
+}
+detectMode();
 
 function add(cls, text){
   const d = document.createElement('div');
@@ -92,8 +134,19 @@ async function ask(q){
   add('user', q);
   const t = add('bot thinking', 'Consulting the volumes…');
   try{
-    const r = await fetch('/api/ask?q='+encodeURIComponent(q));
-    const d = await r.json();
+    let d;
+    if(mode === null) await detectMode();
+    if(mode === 'server'){
+      const r = await fetch('api/ask?q='+encodeURIComponent(q));
+      if(!(r.headers.get('content-type')||'').includes('json'))
+        throw new Error('unexpected server response');
+      d = await r.json();
+      if(!r.ok) throw new Error(d.error || ('server error '+r.status));
+    }else if(mode === 'static'){
+      d = await EBSearch.ask(q);
+    }else{
+      throw new Error(NO_DATA_HINT);
+    }
     t.classList.remove('thinking');
     t.textContent = d.answer;
     if(d.sources && d.sources.length){
@@ -116,7 +169,7 @@ async function ask(q){
     }
   }catch(e){
     t.classList.remove('thinking');
-    t.textContent = 'Something went wrong: '+e;
+    t.textContent = (e.message || e).toString();
   }
   chat.scrollTop = chat.scrollHeight;
 }
