@@ -1,0 +1,6 @@
+britannica.db
+britannica.db-shm
+britannica.db-wal
+__pycache__/
+*.pyc
+*.log
