@@ -301,7 +301,12 @@ def clean_wikitext(wikitext):
     t = re.sub(r"^[\*#:;]+\s*", "", t, flags=re.M)  # list markers
     t = html.unescape(t)
     t = re.sub(r"[ \t]+", " ", t)
-    t = re.sub(r"\n{3,}", "\n\n", t)
+    # Collapse single newlines (line-wrap artifacts from the original printed
+    # page) into spaces, but keep blank-line gaps as real paragraph breaks —
+    # both app.py and search.js split rendered passages on "\n\n".
+    paras = re.split(r"\n[ \t]*\n", t)
+    paras = [re.sub(r"\s*\n\s*", " ", p).strip() for p in paras]
+    t = "\n\n".join(p for p in paras if p)
     return t.strip()
 
 # --------------------------------------------------------------------- SQLite
